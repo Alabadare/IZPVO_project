@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 
-CONTENT = f"concurrency test {uuid.uuid4()}".encode()  # new file on every run
+CONTENT = f"concurrency test {uuid.uuid4()}".encode()
 
 
 def upload(_):
@@ -22,5 +22,5 @@ with ThreadPoolExecutor(max_workers=20) as pool:
 codes = Counter(code for code, _ in results)
 ids = {doc_id for _, doc_id in results}
 print("status codes:", dict(codes), "| distinct ids:", len(ids))
-assert codes == {201: 1, 200: 19} and len(ids) == 1, "FAILED"
+assert codes == {202: 1, 200: 19} and len(ids) == 1, "FAILED"
 print("PASSED")

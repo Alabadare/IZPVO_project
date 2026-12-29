@@ -1,4 +1,4 @@
-"""HealthDoc API. Stateless: all data lives in MongoDB and object storage."""
+"""HealthDoc API. Stateless: all data lives in the backing services."""
 import hashlib
 import io
 import os
@@ -9,29 +9,28 @@ from datetime import datetime, timezone
 from urllib.parse import quote
 
 from bson import ObjectId
+from elasticsearch import ApiError, TransportError
 from fastapi import FastAPI, Form, HTTPException, Response, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
-from minio import Minio
 from minio.error import S3Error
-from pymongo import MongoClient
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
-BUCKET = "documents"
-TYPES = {".pdf": "application/pdf", ".txt": "text/plain"}
+from common import BUCKET, INDEX, documents, es, publish, s3
 
-# A write counts only once a majority of the replica set has it.
-client = MongoClient(os.environ["MONGO_URL"], w="majority", wTimeoutMS=5000)
-documents = client.get_default_database().documents
-s3 = Minio(os.environ["S3_ENDPOINT"], access_key=os.environ["MINIO_ROOT_USER"],
-           secret_key=os.environ["MINIO_ROOT_PASSWORD"], secure=False)
+TYPES = {".pdf": "application/pdf", ".txt": "text/plain"}
 
 
 def prepare():
     documents.create_index("sha256", unique=True)
+    documents.create_index([("category", 1), ("year", 1), ("uploaded_at", -1)],
+                           name="browse_idx")
+    documents.create_index([("status", 1), ("uploaded_at", 1)])  # used by sweeper
+    # Schema evolution: Phase 1 records still have to be indexed.
+    documents.update_many({"status": "stored"}, {"$set": {"status": "pending"}})
     if not s3.bucket_exists(BUCKET):
         try:
             s3.make_bucket(BUCKET)
-        except S3Error as e:  # another instance created it first
+        except S3Error as e:
             if e.code != "BucketAlreadyOwnedByYou":
                 raise
 
@@ -43,7 +42,7 @@ async def lifespan(app):
             prepare()
             break
         except Exception as e:
-            print("waiting for dependencies:", e, flush=True)
+            print("waiting for dependencies:", e)
             time.sleep(2)
     else:
         raise RuntimeError("database or storage not reachable")
@@ -56,7 +55,7 @@ app = FastAPI(title="HealthDoc", lifespan=lifespan)
 @app.middleware("http")
 async def add_instance_header(request, call_next):
     response = await call_next(request)
-    response.headers["X-Instance"] = socket.gethostname()  # shows load balancing
+    response.headers["X-Instance"] = socket.gethostname()
     return response
 
 
@@ -83,8 +82,7 @@ def health():
     return {"status": "ok"}
 
 
-# Plain "def" endpoints run in a thread pool, so blocking drivers are fine.
-@app.post("/documents", status_code=201)
+@app.post("/documents", status_code=202)
 def upload(response: Response, file: UploadFile, title: str = Form(),
            author: str = Form(), year: int = Form(), category: str = Form(),
            keywords: str = Form("")):
@@ -93,23 +91,42 @@ def upload(response: Response, file: UploadFile, title: str = Form(),
         raise HTTPException(415, "Only PDF and TXT files are accepted")
     data = file.file.read()
     digest = hashlib.sha256(data).hexdigest()
-
-    # 1. File first. The key is the content hash, so a retry is harmless.
     s3.put_object(BUCKET, digest, io.BytesIO(data), len(data),
                   content_type=TYPES[extension])
-    # 2. Then metadata. The document exists only once this succeeds.
     doc = {"sha256": digest, "title": title, "authors": [author], "year": year,
            "category": category.strip().lower(),
            "keywords": [k.strip() for k in keywords.split(",") if k.strip()],
            "content_type": TYPES[extension], "size_bytes": len(data),
-           "status": "stored", "uploaded_at": datetime.now(timezone.utc),
+           "status": "pending", "uploaded_at": datetime.now(timezone.utc),
            "schema_version": 1}
     try:
         documents.insert_one(doc)
     except DuplicateKeyError:
         response.status_code = 200
-        doc = documents.find_one({"sha256": digest})
+        return {"id": str(documents.find_one({"sha256": digest})["_id"])}
+    try:
+        publish(str(doc["_id"]))
+    except Exception as e:  # the sweeper will publish it later
+        print("publish failed:", repr(e))
     return {"id": str(doc["_id"])}
+
+
+@app.get("/search")
+def search(q: str, category: str | None = None, year: int | None = None):
+    filters = []
+    if category:
+        filters.append({"term": {"category": category.strip().lower()}})
+    if year:
+        filters.append({"term": {"year": year}})
+    query = {"bool": {"filter": filters, "must": {"multi_match": {
+        "query": q, "fields": ["title^3", "keywords^2", "content"]}}}}
+    try:
+        result = es.search(index=INDEX, query=query, size=20,
+                           source_excludes=["content"])
+    except (ApiError, TransportError):
+        raise HTTPException(503, "Search is temporarily unavailable")
+    return [{"id": h["_id"], "score": h["_score"], **h["_source"]}
+            for h in result["hits"]["hits"]]
 
 
 @app.get("/documents")
